@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axfs_vfs::{VfsError, VfsNodeType, VfsResult};
+use axfs_vfs::{VfsError, VfsNodeType, VfsOps, VfsResult};
 
 use crate::*;
 
@@ -133,4 +133,40 @@ fn test_ramfs() {
     assert_eq!(root.remove("./foo//.//f3"), Ok(()));
     assert_eq!(root.remove("./foo"), Ok(()));
     assert!(ramfs.root_dir_node().get_entries().is_empty());
+}
+
+#[test]
+fn rename_replaces_the_destination_and_keeps_the_source_node() -> VfsResult {
+    let root = RamFileSystem::new().root_dir();
+    root.create("dir", VfsNodeType::Dir)?;
+    root.create("dir/source", VfsNodeType::File)?;
+    root.create("dir/destination", VfsNodeType::File)?;
+    let source = root.clone().lookup("dir/source")?;
+    let destination = root.clone().lookup("dir/destination")?;
+    source.write_at(0, b"new")?;
+    destination.write_at(0, b"old")?;
+
+    assert_eq!(
+        root.rename("dir/missing", "dir/destination"),
+        Err(VfsError::NotFound)
+    );
+    assert!(Arc::ptr_eq(
+        &destination,
+        &root.clone().lookup("dir/destination")?
+    ));
+
+    root.rename("dir/./source", "dir/destination")?;
+    assert!(matches!(
+        root.clone().lookup("dir/source"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(Arc::ptr_eq(
+        &source,
+        &root.clone().lookup("dir/destination")?
+    ));
+    let mut content = [0; 3];
+    destination.read_at(0, &mut content)?;
+    assert_eq!(&content, b"old");
+    root.rename("dir/destination", "dir/destination")?;
+    Ok(())
 }

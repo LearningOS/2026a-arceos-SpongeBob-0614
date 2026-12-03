@@ -86,10 +86,12 @@ impl RootDirectory {
         // Find the filesystem that has the longest mounted path match
         // TODO: more efficient, e.g. trie
         for (i, mp) in self.mounts.iter().enumerate() {
-            // skip the first '/'
-            if path.starts_with(&mp.path[1..]) && mp.path.len() - 1 > max_len {
-                max_len = mp.path.len() - 1;
-                idx = i;
+            let mount_path = &mp.path[1..];
+            if let Some(rest) = path.strip_prefix(mount_path) {
+                if (rest.is_empty() || rest.starts_with('/')) && mount_path.len() > max_len {
+                    max_len = mount_path.len();
+                    idx = i;
+                }
             }
         }
 
@@ -133,12 +135,16 @@ impl VfsNodeOps for RootDirectory {
     }
 
     fn rename(&self, src_path: &str, dst_path: &str) -> VfsResult {
-        self.lookup_mounted_fs(src_path, |fs, rest_path| {
-            if rest_path.is_empty() {
-                ax_err!(PermissionDenied) // cannot rename mount points
-            } else {
-                fs.root_dir().rename(rest_path, dst_path)
-            }
+        self.lookup_mounted_fs(src_path, |src_fs, src| {
+            self.lookup_mounted_fs(dst_path, |dst_fs, dst| {
+                if src.is_empty() || dst.is_empty() {
+                    ax_err!(PermissionDenied) // cannot rename mount points
+                } else if !Arc::ptr_eq(&src_fs, &dst_fs) {
+                    ax_err!(Unsupported) // cannot rename across filesystems
+                } else {
+                    src_fs.root_dir().rename(src, dst)
+                }
+            })
         })
     }
 }
@@ -302,9 +308,58 @@ pub(crate) fn set_current_dir(path: &str) -> AxResult {
 }
 
 pub(crate) fn rename(old: &str, new: &str) -> AxResult {
-    if parent_node_of(None, new).lookup(new).is_ok() {
-        warn!("dst file already exist, now remove it");
-        remove_file(None, new)?;
+    if old.is_empty() || new.is_empty() {
+        return ax_err!(NotFound);
     }
-    parent_node_of(None, old).rename(old, new)
+    let cwd = CURRENT_DIR_PATH.lock().clone();
+    let src = resolve_rename_path(&cwd, old)?;
+    let dst = resolve_rename_path(&cwd, new)?;
+    if (old.ends_with('/') || new.ends_with('/')) && !lookup(None, &src)?.get_attr()?.is_dir() {
+        return ax_err!(NotADirectory);
+    }
+    // Filesystems such as FAT may require the destination to be removed first.
+    match ROOT_DIR.rename(&src, &dst) {
+        Err(AxError::AlreadyExists) => {
+            remove_file(None, &dst)?;
+            ROOT_DIR.rename(&src, &dst)
+        }
+        result => result,
+    }
+}
+
+fn resolve_rename_path(cwd: &str, path: &str) -> AxResult<String> {
+    let stripped = path.trim_end_matches('/');
+    let (parents, name) = stripped.rsplit_once('/').unwrap_or(("", stripped));
+    if name.is_empty() {
+        return ax_err!(PermissionDenied);
+    }
+    if matches!(name, "." | "..") {
+        return ax_err!(InvalidInput);
+    }
+
+    let mut resolved = if path.starts_with('/') {
+        String::new()
+    } else {
+        String::from(cwd.trim_end_matches('/'))
+    };
+    for component in parents.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if let Some(separator) = resolved.rfind('/') {
+                    resolved.truncate(separator);
+                }
+            }
+            dir => {
+                resolved.push('/');
+                resolved.push_str(dir);
+                if !lookup(None, &resolved)?.get_attr()?.is_dir() {
+                    return ax_err!(NotADirectory);
+                }
+            }
+        }
+    }
+    resolved.push('/');
+    resolved.push_str(name);
+    Ok(resolved)
 }

@@ -9,5 +9,10 @@ cfg_if::cfg_if! {
 #[cfg(feature = "devfs")]
 pub use axfs_devfs as devfs;
 
-#[cfg(feature = "ramfs")]
-pub use axfs_ramfs as ramfs;
+#[cfg(any(feature = "ramfs", feature = "procfs", feature = "sysfs"))]
+use axsync::spin::SpinNoIrq as RamFsLock;
+
+// Use the in-tree implementation for the mounted RAM filesystems.
+#[cfg(any(feature = "ramfs", feature = "procfs", feature = "sysfs"))]
+#[path = "../../../../axfs_ramfs/src/ramfs.rs"]
+pub mod ramfs;

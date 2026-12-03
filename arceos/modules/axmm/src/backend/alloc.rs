@@ -41,15 +41,21 @@ impl Backend {
             populate
         );
         if populate {
-            // allocate all possible physical frames for populated mapping.
+            let mut mapped = 0;
             for addr in PageIter4K::new(start, start + size).unwrap() {
-                if let Some(frame) = alloc_frame(true) {
-                    if let Ok(tlb) = pt.map(addr, frame, PageSize::Size4K, flags) {
-                        tlb.ignore(); // TLB flush on map is unnecessary, as there are no outdated mappings.
-                    } else {
-                        return false;
-                    }
-                }
+                let Some(frame) = alloc_frame(true) else {
+                    break;
+                };
+                let Ok(tlb) = pt.map(addr, frame, PageSize::Size4K, flags) else {
+                    dealloc_frame(frame);
+                    break;
+                };
+                tlb.ignore(); // There is no outdated translation for a new mapping.
+                mapped += PAGE_SIZE_4K;
+            }
+            if mapped != size {
+                self.unmap_alloc(start, mapped, pt, populate);
+                return false;
             }
             true
         } else {
